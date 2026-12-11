@@ -1,6 +1,8 @@
 from time import sleep
-from dab_tester import YesNoQuestion, Default_Validations
+from dab_tester import YesNoQuestion, Default_Validations, log
 import jsons
+from jsonschema import validators as jsonschema_validators
+from packaging.version import Version, InvalidVersion
 from schema import dab_response_validator
 from util.enforcement_manager import EnforcementManager
 from logger import LOGGER
@@ -69,26 +71,72 @@ def settings_list(test_result, durationInMs=0, expectedLatencyMs=0):
             except Exception:
                 pass
         return False
-    # Determine DAB version and required keys
+    # Determine DAB version and version-filtered spec schema (2.1 settings are never checked on 2.0)
     version = getattr(dab_tester, "DAB_VERSION", None) or "2.0"
-    schema = list_system_settings_schema_21 if version == "2.1" else list_system_settings_schema_20
-    required_keys = schema.get("required", [])
+    try:
+        is_21 = Version(str(version)) >= Version("2.1")
+    except InvalidVersion:
+        is_21 = str(version) == "2.1"
+    schema = list_system_settings_schema_21 if is_21 else list_system_settings_schema_20
+    required_settings = [k for k in schema.get("required", []) if k != "status"]
 
-    # Compute and log missing fields (soft — do not fail)
-    missing = [k for k in required_keys if k not in response]
-    if missing:
-        line1 = f"system/settings/list ({version}) — Missing fields mark the operation as unsupported; not implement via DAB."
-        line2 = f" → claimed as Device is not supported this opeartions, Missing: [{', '.join(missing)}]"
+    # Check missing settings and settings explicitly claimed as not supported for this DAB version
+    missing = []
+    unsupported = []
+    for key in required_settings:
+        if key not in response:
+            missing.append(key)
+            continue
+        val = response[key]
+        if isinstance(val, bool) and val is False:
+            unsupported.append(f"{key} (false)")
+        elif isinstance(val, list) and len(val) == 0:
+            unsupported.append(f"{key} ([])")
+        elif (
+            isinstance(val, dict)
+            and "min" in val
+            and "max" in val
+            and isinstance(val["min"], (int, float))
+            and isinstance(val["max"], (int, float))
+            and val["min"] >= val["max"]
+        ):
+            unsupported.append(f"{key} (min={val['min']}, max={val['max']})")
 
-        if hasattr(LOGGER, "result"):
-            LOGGER.result(line1); LOGGER.result(line2)
+    # Validate non-required schema criteria (field types/structure) for the active DAB version
+    schema_errors = []
+    try:
+        validator_cls = jsonschema_validators.validator_for(schema)
+        validator = validator_cls(schema)
+        for err in validator.iter_errors(response):
+            if err.validator == "required":
+                continue
+            path = ".".join(str(p) for p in err.path)
+            schema_errors.append(f"{path}: {err.message}" if path else err.message)
+    except Exception as error:
+        schema_errors.append(str(error))
 
-        if getattr(test_result, "logs", None) is not None:
-            test_result.logs.extend([line1, line2])
-
-    # Proceed with your existing timing/latency validations
     sleep(0.1)
-    return Default_Validations(test_result, durationInMs, expectedLatencyMs)
+    latency_ok = Default_Validations(test_result, durationInMs, expectedLatencyMs)
+
+    if missing or unsupported or schema_errors:
+        log(
+            test_result,
+            f"system/settings/list (DAB {version}) FAILED — Response does not satisfy DAB {version} spec criteria.",
+        )
+        if missing:
+            log(test_result, f"  Missing setting(s) ({len(missing)}): [{', '.join(missing)}]")
+        if unsupported:
+            log(test_result, f"  Claimed as not supported ({len(unsupported)}): [{', '.join(unsupported)}]")
+        if schema_errors:
+            log(test_result, f"  Schema validation error(s): [{'; '.join(schema_errors)}]")
+        log(
+            test_result,
+            f"Reason: All DAB {version} spec settings are expected in system/settings/list. "
+            f"If any setting is intentionally unsupported by the device, provide justification and ensure system/settings/set returns status 501.",
+        )
+        return False
+
+    return latency_ok
 
 def start_log_collection(test_result, durationInMs=0, expectedLatencyMs=0):
     try:

@@ -512,17 +512,19 @@ class DabTester:
         except InvalidVersion as e:
             self.logger.warn(f"[WARNING] Version comparison failed (invalid version string): {e}")
 
-        if dab_request_topic != "operations/list":
+        op_claimed_unsupported = False
+        claimed_unsupported = False
+        claimed_unsupported_logs = []
+
+        if dab_request_topic not in {"operations/list", "version"}:
             validate_code, prechecker_log = self.dab_checker.is_operation_supported(
                 device_id,
                 dab_request_topic,
             )
             unsupported = validate_code == ValidateCode.UNSUPPORT
             uncertain_install = dab_request_topic == "applications/install" and validate_code == ValidateCode.UNCERTAIN
-            if unsupported or uncertain_install:
-                reason = "\033[1;33m[ OPTIONAL_FAILED - Required DAB Operation is NOT SUPPORTED by this device ]\033[0m"
-                if uncertain_install:
-                    reason = "\033[1;33m[ OPTIONAL_FAILED - Required DAB Operation support could not be confirmed by this device ]\033[0m"
+            if uncertain_install:
+                reason = "\033[1;33m[ OPTIONAL_FAILED - Required DAB Operation support could not be confirmed by this device ]\033[0m"
                 return self._result_before_payload(
                     outcome="OPTIONAL_FAILED",
                     device_id=device_id,
@@ -531,11 +533,40 @@ class DabTester:
                     reason=reason,
                     extra_logs=[prechecker_log],
                 )
+            if unsupported:
+                # Operation is within the device's DAB version but claimed unsupported:
+                # do not skip — still send request and evaluate whether device returns 501.
+                op_claimed_unsupported = True
+                claimed_unsupported = True
+                if prechecker_log:
+                    claimed_unsupported_logs.append(prechecker_log)
 
         # Try to build/resolve payload. If it fails, return a SKIPPED TestResult (no test_start)
-        ok, dab_request_body, skipped_tr = self._resolve_body_or_skip(device_id, dab_request_topic, test_title, body_spec)
-        if not ok:
-            return skipped_tr
+        if op_claimed_unsupported and not is_negative and dab_request_topic in {
+            "applications/install",
+            "applications/install-from-app-store",
+        }:
+            if dab_request_topic == "applications/install":
+                dab_request_body = json.dumps({
+                    "appId": "Sample_App",
+                    "url": "http://localhost/Sample_App.bin",
+                    "format": "bin",
+                    "timeout": 60000,
+                })
+            else:
+                dab_request_body = json.dumps({
+                    "appId": "Sample_App",
+                    "url": "https://example.com/Sample_App",
+                    "timeout": 60000,
+                })
+            ok, skipped_tr = True, None
+        else:
+            ok, dab_request_body, skipped_tr = self._resolve_body_or_skip(device_id, dab_request_topic, test_title, body_spec)
+            if not ok:
+                if op_claimed_unsupported:
+                    dab_request_body = "{}"
+                else:
+                    return skipped_tr
 
         # Announce which test is starting (printed always), now that payload is ready
         self.logger.result(f"Starting test '{test_title}' (ID {test_id}) on topic '{dab_request_topic}' for device '{device_id}'.")
@@ -564,55 +595,58 @@ class DabTester:
 
             # Initialize result object for logging and reporting
             test_result = TestResult(to_test_id(f"{dab_request_topic}/{test_title}"), device_id, dab_request_topic, dab_request_body, "UNKNOWN", "", [])
+            for extra_log in claimed_unsupported_logs:
+                log(test_result, extra_log)
 
-            if dab_request_topic in {"system/settings/set", "system/power-mode/set"}:
+            # ------------------------------------------------------------------------
+            # Capability check (only when the operation itself is not already claimed unsupported)
+            # Claimed-unsupported settings/keys/voice are NOT skipped — they are still sent
+            # and evaluated for status code 501.
+            # ------------------------------------------------------------------------
+            if not op_claimed_unsupported:
+                try:
+                    if dab_request_topic == "system/settings/set":
+                        vc, cap_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
+                        if cap_log:
+                            log(test_result, cap_log)
+                        if vc == ValidateCode.UNSUPPORT:
+                            claimed_unsupported = True
+                except Exception:
+                    # do not alter flow on capability check errors; continue to existing checks
+                    pass
+
+                # Optional precheck for non-negative, non-settings/set tests
+                if not is_negative and dab_request_topic != "system/settings/set":
+                    validate_code, prechecker_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
+                    if prechecker_log:
+                        log(test_result, prechecker_log)
+                    if validate_code == ValidateCode.UNSUPPORT:
+                        if dab_request_topic in {
+                            "input/key-press",
+                            "input/long-key-press",
+                            "voice/set",
+                            "voice/send-text",
+                            "voice/send-audio",
+                        }:
+                            claimed_unsupported = True
+                        else:
+                            test_result.test_result = "OPTIONAL_FAILED"
+                            log(test_result, f"\033[1;33m[ OPTIONAL_FAILED ]\033[0m")
+                            total_ms = int((time.time() - section_wall_start) * 1000)
+                            self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
+                            return test_result
+
+            if not claimed_unsupported and dab_request_topic in {"system/settings/set", "system/power-mode/set"}:
                 restore_request = self._capture_restore_request(
                     device_id, dab_request_topic, dab_request_body, test_result
                 )
-
-            # ------------------------------------------------------------------------
-            # Capability filter 
-            # Gate topics that depend on settings lists. If unsupported ⇒ OPTIONAL_FAILED.
-            # Uses dab_checker.precheck(...) so it can consult system/settings/list.
-            # Runs for both positive and negative tests (keeps rest of logic intact).
-            # ------------------------------------------------------------------------
-            try:
-                if dab_request_topic in {"system/settings/set"}:
-                    vc, cap_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
-                    if vc == ValidateCode.UNSUPPORT:
-                        test_result.test_result = "OPTIONAL_FAILED"
-                        if cap_log:
-                            log(test_result, cap_log)
-                        log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Unsupported by device capability lists ]\033[0m")
-                        total_ms = int((time.time() - section_wall_start) * 1000)
-                        self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
-                        return test_result
-            except Exception:
-                # do not alter flow on capability check errors; continue to existing checks
-                pass
-
-            # ------------------------------------------------------------------------
-            # If precheck is supported and this is not a negative test case
-            # Use precheck to determine if operation is supported
-            # Optional precheck for non-negative tests
-            # ------------------------------------------------------------------------
-            if not is_negative:
-                validate_code, prechecker_log = self.dab_checker.precheck(device_id, dab_request_topic, dab_request_body)
-                if validate_code == ValidateCode.UNSUPPORT:
-                    test_result.test_result = "OPTIONAL_FAILED"
-                    log(test_result, prechecker_log)
-                    log(test_result, f"\033[1;33m[ OPTIONAL_FAILED ]\033[0m")
-                    total_ms = int((time.time() - section_wall_start) * 1000)
-                    self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
-                    return test_result
-                log(test_result, prechecker_log)
 
             start = datetime.datetime.now()
 
             try:
                 # Send DAB request via broker
                 try:
-                    if dab_request_topic in {"system/settings/set", "system/power-mode/set"}:
+                    if not claimed_unsupported and dab_request_topic in {"system/settings/set", "system/power-mode/set"}:
                         state_change_attempted = True
                     code = self.execute_cmd(device_id, dab_request_topic, dab_request_body)
                     resp_text = self.dab_client.response() or ""
@@ -634,8 +668,26 @@ class DabTester:
                     self.logger.test_end(outcome=test_result.test_result, duration_ms=total_ms)
                     return test_result
 
+                # Evaluate operations/capabilities claimed as unsupported: must return 501
+                if claimed_unsupported:
+                    actual_status = self.dab_client.last_error_code()
+                    if actual_status == 501:
+                        test_result.test_result = "OPTIONAL_FAILED"
+                        log(test_result, "\033[1;33m[ OPTIONAL_FAILED - Claimed unsupported and returned expected 501 Not Implemented ]\033[0m")
+                    elif is_negative and actual_status in (400, 404):
+                        test_result.test_result = "PASS"
+                        log(test_result, f"\033[1;33m[ NEGATIVE TEST PASSED - Expected Error Code {actual_status} ]\033[0m")
+                    else:
+                        test_result.test_result = "FAILED"
+                        expected_desc = "501 (or 400/404 for negative test)" if is_negative else "501"
+                        log(
+                            test_result,
+                            f"\033[1;31m[ FAILED - Claimed unsupported, expected status {expected_desc}, but received {actual_status} ]\033[0m",
+                        )
+                        if actual_status != 200:
+                            self.dab_client.last_error_msg()
                 # If execution succeeded (error code 200)
-                if code == 0:
+                elif code == 0:
                     end = datetime.datetime.now()
                     durationInMs = int((end - start).total_seconds() * 1000)
 
@@ -1270,16 +1322,29 @@ class DabTester:
 
             if response:
                 resp_json = json.loads(response)
-                self.dab_version = resp_json.get("DAB Version", "2.0")
+                versions = resp_json.get("versions")
+                detected = None
+                if isinstance(versions, list) and versions:
+                    valid_versions = []
+                    for v in versions:
+                        try:
+                            valid_versions.append((Version(str(v)), str(v)))
+                        except InvalidVersion:
+                            pass
+                    if valid_versions:
+                        detected = max(valid_versions, key=lambda item: item[0])[1]
+                self.dab_version = detected or resp_json.get("DAB Version", "2.0")
                 DAB_VERSION = self.dab_version
                 self.logger.info(f"DAB version detected: {self.dab_version}.")
             else:
                 self.logger.warn("The DAB version check returned an empty response. Defaulting to 2.0.")
                 self.dab_version = "2.0"
+                DAB_VERSION = self.dab_version
 
         except Exception as e:
             self.logger.error(f"Could not detect the DAB version due to an error: {e}. Defaulting to 2.0.")
             self.dab_version = "2.0"
+            DAB_VERSION = self.dab_version
 
     def get_device_info(self, device_id):
         try:

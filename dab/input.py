@@ -1,8 +1,18 @@
 from schema import dab_response_validator
 from time import sleep
-from dab_tester import YesNoQuestion, Default_Validations
+from dab_tester import YesNoQuestion, Default_Validations, log
 from util.enforcement_manager import EnforcementManager
 import json
+
+MANDATORY_KEYS = [
+    "KEY_HOME",
+    "KEY_UP",
+    "KEY_DOWN",
+    "KEY_LEFT",
+    "KEY_RIGHT",
+    "KEY_ENTER",
+    "KEY_BACK",
+]
 
 class KeyList:
     key_list = []
@@ -66,13 +76,32 @@ def list(test_result, durationInMs=0, expectedLatencyMs=0):
         dab_response_validator.validate_key_list_schema(test_result.response)
     except Exception as error:
         print("Schema error:", error)
+        log(test_result, f"input/key/list FAILED — Schema validation error: {error}")
         return False
-    response  = json.loads(test_result.response)
+    response = json.loads(test_result.response)
     if response['status'] != 200:
         return False
-    if len(response['keyCodes']) <=0:
+    key_codes = response.get('keyCodes') or []
+    if len(key_codes) <= 0:
+        log(test_result, "input/key/list FAILED — Returned empty keyCodes list.")
         return False
-    KeyList.key_list = response['keyCodes']
+    KeyList.key_list = key_codes
     EnforcementManager().add_supported_keys(KeyList.key_list)
+
+    key_set = {k.strip() for k in key_codes if isinstance(k, str) and k.strip()}
+    missing_keys = [k for k in MANDATORY_KEYS if k not in key_set]
+
     sleep(0.1)
-    return Default_Validations(test_result, durationInMs, expectedLatencyMs)
+    latency_ok = Default_Validations(test_result, durationInMs, expectedLatencyMs)
+    if missing_keys:
+        log(
+            test_result,
+            f"input/key/list FAILED — Missing {len(missing_keys)} mandatory key(s): [{', '.join(missing_keys)}]",
+        )
+        log(
+            test_result,
+            "Reason: Mandatory navigation keys are expected in input/key/list. "
+            "If any key is intentionally unsupported by the device, provide justification and ensure input/key-press returns status 501.",
+        )
+        return False
+    return latency_ok
